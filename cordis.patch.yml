@@ -1,0 +1,25 @@
+# ============================================================================
+# dsh-antigravity —— Google Antigravity 合规调用与四档路由插件（DSH / DSHSD）
+# ============================================================================
+# 严格遵循 Antigravity 附加服务条款第 6 条：
+#   - 只拉起本地未经修改的官方 `agy` CLI（headless `-p` / `models` / `usage`）；
+#   - 绝不读取、提取或复用 OAuth Token，也不充当外部 Agent 循环的裸模型代理；
+#   - 支持四档路由（无路由 off / 协作模式 collab / 工作路由 work / 完全路由 full）、
+#     实时流式进度监控与强监督双签验收，并在 DSHSD 设置页提供完整专属设置界面。
+# ============================================================================
+
+- insert:
+    - id: dsh-antigravity
+      name: dsh-antigravity
+      config:
+        enabled: true
+        enableTools: true
+        enableSubagentProvider: true
+        routingMode: off
+        applyToAllSessions: true
+        preserveResponseVerbatim: true
+        autoApprove: true
+        defaultMode: accept-edits
+        sandbox: false
+        defaultTimeoutSeconds: 600
+        maxConcurrent: 3
