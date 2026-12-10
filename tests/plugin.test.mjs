@@ -20,6 +20,7 @@ import {
   createCollabNoticeMessage,
   isCasualGreetingPrompt,
   isRiskyToolAction,
+  parseDiscussVerdict,
   parseSignoffVerdict,
   parseWatchdogVerdict,
 } from '../src/collab-coordinator.js'
@@ -761,6 +762,7 @@ test('unit & contract: supervised collab mode (startup gate, watchdog block/advi
     })
 
     assert.ok(registeredTools.has('antigravity_collab_ack'))
+    assert.ok(registeredTools.has('antigravity_collab_discuss'))
 
     const injectedMessages = []
     const sessionEvents = [
@@ -836,18 +838,70 @@ test('unit & contract: supervised collab mode (startup gate, watchdog block/advi
     assert.match(injectedMessages[0].content[0].text, /Antigravity 监视器已拦截前台操作/)
     assert.match(injectedMessages[0].content[0].text, /禁止用 rm -rf 清目录/)
 
-    // Subsequent local tool is HARD-DENIED while block is active
+    // Subsequent local tool is HARD-DENIED while block is active, while antigravity_collab_discuss stays ALLOWED!
     const blockedByWatchdog = await preExec({ name: 'edit_file', agent: mockAgent }, allowNext)
     assert.equal(blockedByWatchdog.kind, 'deny')
     assert.match(blockedByWatchdog.reason, /Antigravity 监视器已阻止/)
+    assert.deepEqual(await preExec({ name: 'antigravity_collab_discuss', agent: mockAgent }, allowNext), {
+      kind: 'allow',
+    })
 
-    // Foreground acknowledges via antigravity_collab_ack -> unlocks local tools!
+    // Bidirectional debate: Round 1 `continue` keeps block; Round 2 `consensus` unlocks automatically!
+    const discussTool = registeredTools.get('antigravity_collab_discuss')
+    nextScriptedResponses.push(
+      '<<<COLLAB_DISCUSS\n{"status":"continue","agreed_plan":"","reply":"直接删除整个目录风险过高，请提供受影响文件清单。","counter_proposal":"仅删除 dist 产物目录并保留 src","delegate_to_agy":"","user_question":""}\n>>>'
+    )
+    const d1 = await discussTool.execute(
+      {
+        topic: '清理构建残留的方式',
+        my_position: '我想快速清理旧文件避免构建污染',
+        evidence: '上次构建报错提示缓存冲突',
+      },
+      { callId: 'c-disc-1', signal: new AbortController().signal, agent: mockAgent }
+    )
+    assert.equal(d1.status, 'continue')
+    assert.equal(d1.unlocked, false)
+    assert.equal((await preExec({ name: 'edit_file', agent: mockAgent }, allowNext)).kind, 'deny')
+
+    nextScriptedResponses.push(
+      '<<<COLLAB_DISCUSS\n{"status":"consensus","agreed_plan":"只清理 dist/ 缓存目录，绝不碰 src/，核心状态机迁移交由 antigravity_agent","reply":"收到你的报错日志，只清 dist/ 既安全又解决冲突，达成一致。","counter_proposal":"","delegate_to_agy":"实现状态机迁移","user_question":""}\n>>>'
+    )
+    const d2 = await discussTool.execute(
+      {
+        topic: '清理构建残留的方式',
+        my_position: '同意不动 src/，只删 dist/ 缓存目录，并把核心状态机迁移交给你',
+        proposed_consensus: '仅删 dist/，核心状态机迁移交由 antigravity_agent',
+      },
+      { callId: 'c-disc-2', signal: new AbortController().signal, agent: mockAgent }
+    )
+    assert.equal(d2.status, 'consensus')
+    assert.equal(d2.unlocked, true)
+    assert.match(d2.agreed_plan, /只清理 dist\//)
+    // Consensus automatically unlocked local tools!
+    assert.deepEqual(await preExec({ name: 'edit_file', agent: mockAgent }, allowNext), { kind: 'allow' })
+
+    // Verify lossless presentationMeta on discuss tool
+    if (existsSync(DSH_VALUES_PATH)) {
+      const { snapshotJsonValue } = await import(pathToFileURL(DSH_VALUES_PATH).href)
+      assert.doesNotThrow(() =>
+        snapshotJsonValue(discussTool.output.presentationMeta({ topic: '清理构建残留的方式' }, d2))
+      )
+    }
+
+    // Verify discuss verdict parser directly for escalate_user
+    const esc = parseDiscussVerdict(
+      '<<<COLLAB_DISCUSS\n{"status":"escalate_user","agreed_plan":"","reply":"是否破坏向后兼容需用户决定","counter_proposal":"","delegate_to_agy":"","user_question":"是否允许破坏 v1 API 兼容？"}\n>>>'
+    )
+    assert.equal(esc.status, 'escalate_user')
+    assert.match(esc.userQuestion, /破坏 v1 API/)
+
+    // Foreground acknowledges via antigravity_collab_ack as well (now no active block)
     const ackOut = await registeredTools.get('antigravity_collab_ack').execute(
-      { response: '已停止删除命令', next_plan: '按建议只清理构建目录并把核心迁移交给 antigravity_agent' },
+      { response: '已达成共识', next_plan: '按双方共识只清理 dist/ 目录' },
       { agent: mockAgent }
     )
     assert.equal(ackOut.cleared, true)
-    assert.equal(ackOut.had_intervention, true)
+    assert.equal(ackOut.had_intervention, false)
     assert.deepEqual(await preExec({ name: 'edit_file', agent: mockAgent }, allowNext), { kind: 'allow' })
 
     // Gate 3: Dual sign-off — Round 1 REJECTED keeps turn open via agent.inject()

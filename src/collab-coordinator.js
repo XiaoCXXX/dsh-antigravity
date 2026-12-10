@@ -5,6 +5,7 @@ export const COLLAB_BOOTSTRAP_ALLOW = Object.freeze([
   'antigravity_models',
   'antigravity_usage',
   'antigravity_collab_ack',
+  'antigravity_collab_discuss',
   'ask_user_question',
   'todo_write',
   'exit_plan_mode',
@@ -153,8 +154,8 @@ function extractJsonObjectFromText(rawText) {
   const text = String(rawText ?? '').trim()
   if (!text) return null
 
-  // 1. Marked block <<<COLLAB_VERDICT ... >>>
-  const markerMatch = text.match(/<<<COLLAB_VERDICT\s*([\s\S]*?)>>>/i)
+  // 1. Marked block <<<COLLAB_VERDICT ... >>> or <<<COLLAB_DISCUSS ... >>>
+  const markerMatch = text.match(/<<<(?:COLLAB_VERDICT|COLLAB_DISCUSS)\s*([\s\S]*?)>>>/i)
   const candidates = []
   if (markerMatch && markerMatch[1]) {
     candidates.push(markerMatch[1].trim())
@@ -286,6 +287,67 @@ export function parseSignoffVerdict(rawText) {
   }
 }
 
+export function parseDiscussVerdict(rawText) {
+  const parsed = extractJsonObjectFromText(rawText)
+  if (parsed && typeof parsed.status === 'string') {
+    const rawStatus = parsed.status.trim().toLowerCase()
+    const status =
+      rawStatus === 'consensus' || rawStatus === 'agreed' || rawStatus === 'agree'
+        ? 'consensus'
+        : rawStatus === 'escalate_user' || rawStatus === 'escalate' || rawStatus === 'ask_user'
+          ? 'escalate_user'
+          : 'continue'
+    return {
+      status,
+      agreedPlan:
+        typeof parsed.agreed_plan === 'string'
+          ? parsed.agreed_plan.trim()
+          : typeof parsed.agreedPlan === 'string'
+            ? parsed.agreedPlan.trim()
+            : '',
+      reply: typeof parsed.reply === 'string' ? parsed.reply.trim() : '',
+      counterProposal:
+        typeof parsed.counter_proposal === 'string'
+          ? parsed.counter_proposal.trim()
+          : typeof parsed.counterProposal === 'string'
+            ? parsed.counterProposal.trim()
+            : '',
+      delegateToAgy:
+        typeof parsed.delegate_to_agy === 'string'
+          ? parsed.delegate_to_agy.trim()
+          : typeof parsed.delegateToAgy === 'string'
+            ? parsed.delegateToAgy.trim()
+            : '',
+      userQuestion:
+        typeof parsed.user_question === 'string'
+          ? parsed.user_question.trim()
+          : typeof parsed.userQuestion === 'string'
+            ? parsed.userQuestion.trim()
+            : '',
+    }
+  }
+
+  const text = String(rawText ?? '').trim()
+  if (/"status"\s*:\s*"consensus"/i.test(text) || /^\s*(CONSENSUS|达成共识|同意)/i.test(text)) {
+    return {
+      status: 'consensus',
+      agreedPlan: truncateText(text, 500),
+      reply: truncateText(text, 800),
+      counterProposal: '',
+      delegateToAgy: '',
+      userQuestion: '',
+    }
+  }
+  return {
+    status: 'continue',
+    agreedPlan: '',
+    reply: truncateText(text || 'Antigravity 提出了进一步讨论意见。', 800),
+    counterProposal: '',
+    delegateToAgy: '',
+    userQuestion: '',
+  }
+}
+
 export function extractTurnContextFromSession(session) {
   let userPrompt = ''
   let assistantResponse = ''
@@ -342,7 +404,16 @@ export function formatActionTimeline(actions, limit = 16) {
     .join('\n')
 }
 
-export function buildWatchdogPrompt({ userPrompt, actions, collabStyle, triggerReason }) {
+export function buildWatchdogPrompt({ userPrompt, actions, collabStyle, triggerReason, activeConsensus }) {
+  const consensusSection = activeConsensus?.agreedPlan
+    ? [
+        '',
+        '【双方已达成的共识（请尊重已一致同意的方案，除非发现新的严重 Bug）】',
+        `- 议题：${truncateText(activeConsensus.topic || '技术方案', 200)}`,
+        `- 共识方案：${truncateText(activeConsensus.agreedPlan, 800)}`,
+      ]
+    : []
+
   return [
     '你是当前 DSH 协作会话中的「Antigravity 监督架构师（只读 plan 模式）」。',
     '你的职责：监视前台 DSH 模型的工作轨迹，及时发现它在干蠢事（例如：死循环重试同一报错、破坏性命令、偏离需求、低效暴力改法、或者硬啃本应交给你处理的高难度编码任务），并给出精准拦截或更优方案。',
@@ -352,6 +423,7 @@ export function buildWatchdogPrompt({ userPrompt, actions, collabStyle, triggerR
     '',
     '【用户本轮需求】',
     truncateText(userPrompt || '（未捕获，请结合工作区与操作记录判断）', 1500),
+    ...consensusSection,
     '',
     '【前台最近操作轨迹】',
     formatActionTimeline(actions, 18),
@@ -368,7 +440,16 @@ export function buildWatchdogPrompt({ userPrompt, actions, collabStyle, triggerR
   ].join('\n')
 }
 
-export function buildSignoffPrompt({ userPrompt, actions, assistantResponse, round, maxRounds }) {
+export function buildSignoffPrompt({ userPrompt, actions, assistantResponse, round, maxRounds, activeConsensus }) {
+  const consensusSection = activeConsensus?.agreedPlan
+    ? [
+        '',
+        '【本轮双方已达成的共识方案】',
+        `- 议题：${truncateText(activeConsensus.topic || '技术方案', 200)}`,
+        `- 共识方案：${truncateText(activeConsensus.agreedPlan, 800)}`,
+      ]
+    : []
+
   return [
     `你是当前 DSH 协作会话中的「Antigravity 双签验收官（只读 plan 模式 · 第 ${round}/${maxRounds} 轮验收）」。`,
     '当前协作协议规定：**必须 Antigravity 和前台 DSH 双方都认为任务真正完成，本轮会话才能结束。**',
@@ -376,6 +457,7 @@ export function buildSignoffPrompt({ userPrompt, actions, assistantResponse, rou
     '',
     '【用户本轮原始需求】',
     truncateText(userPrompt || '（未捕获，请结合操作轨迹与前台汇报判断）', 2000),
+    ...consensusSection,
     '',
     '【本轮双方执行轨迹】',
     formatActionTimeline(actions, 25),
@@ -394,6 +476,113 @@ export function buildSignoffPrompt({ userPrompt, actions, assistantResponse, rou
   ].join('\n')
 }
 
+export function buildDiscussPrompt({
+  userPrompt,
+  actions,
+  pendingIntervention,
+  lastSignoff,
+  discussions,
+  topic,
+  myPosition,
+  evidence,
+  proposedConsensus,
+  round,
+  maxRounds,
+}) {
+  const contextLines = []
+  if (pendingIntervention) {
+    contextLines.push(
+      '【当前生效的监视拦截背景】',
+      `- 结论：${pendingIntervention.summary || ''}`,
+      pendingIntervention.reason ? `- 原因：${pendingIntervention.reason}` : '',
+      pendingIntervention.suggestion ? `- 原建议：${pendingIntervention.suggestion}` : '',
+      pendingIntervention.betterPlan ? `- 原更优方案：${pendingIntervention.betterPlan}` : ''
+    )
+  } else if (lastSignoff && lastSignoff.status === 'rejected') {
+    contextLines.push(
+      '【最近一次双签驳回背景】',
+      `- 结论：${lastSignoff.lastSummary || ''}`,
+      ...(Array.isArray(lastSignoff.lastIssues) ? lastSignoff.lastIssues.map((x) => `- 问题：${x}`) : [])
+    )
+  }
+
+  const historyLines =
+    Array.isArray(discussions) && discussions.length > 0
+      ? [
+          '',
+          '【本轮历史讨论记录】',
+          ...discussions.slice(-6).map((d, idx) =>
+            `${idx + 1}. 议题「${truncateText(d.topic, 80)}」| 前台观点：${truncateText(d.myPosition, 200)} | AGY 回复(${d.status})：${truncateText(d.reply || d.agreedPlan || d.counterProposal, 260)}`
+          ),
+        ]
+      : []
+
+  return [
+    `你是协作模式中的「Antigravity 技术搭档（只读 plan 模式 · 双端讨论第 ${round}/${maxRounds} 轮）」。`,
+    '前台 DSH 主模型就一个技术方案或分歧向你发起平等、务实的讨论，目标是**基于事实与代码证据快速达成最佳共识**后再继续执行。',
+    '',
+    '【用户本轮原始需求】',
+    truncateText(userPrompt || '（未捕获，请结合工作区与讨论内容判断）', 1500),
+    ...contextLines.filter(Boolean),
+    ...historyLines,
+    '',
+    '【本轮近期操作轨迹】',
+    formatActionTimeline(actions, 14),
+    '',
+    '【前台 DSH 本次发言】',
+    `- 讨论议题：${truncateText(topic, 300)}`,
+    `- 前台立场与理由：${truncateText(myPosition, 1600)}`,
+    evidence ? `- 前台提供的证据/日志/代码依据：${truncateText(evidence, 1600)}` : '',
+    proposedConsensus ? `- 前台提议的共识/折中方案：${truncateText(proposedConsensus, 1000)}` : '',
+    '',
+    '【讨论原则】',
+    '1. 如有需要，请只读查看相关源码/配置核实事实（不要修改任何文件）。',
+    '2. **实事求是、不固执己见也不盲从**：如果前台拿出了更准确的运行证据或更简洁合理的方案，请大方采纳并给出 `status: "consensus"`；如果前台方案确有缺陷或隐患，请清晰指出反例并给出可落地的折中方案（`status: "continue"` 或带修正的 `consensus`）。',
+    '3. 如果这是纯产品取舍/需求不明确（双方都无法单方面决定），返回 `status: "escalate_user"` 并给出清晰简短的 `user_question`。',
+    '4. 严格在回复末尾输出一个 JSON 标记块：',
+    '<<<COLLAB_DISCUSS',
+    '{"status":"consensus|continue|escalate_user","agreed_plan":"达成共识后的明确执行方案（consensus 时必填）","reply":"直接回复前台的观点、论据与权衡分析","counter_proposal":"未达成共识时的替代或折中方案（continue 时填写）","delegate_to_agy":"共识中建议交由 antigravity_agent 承担的高难度编码任务（如有）","user_question":"需要用户拍板时的问题（escalate_user 时填写）"}',
+    '>>>',
+  ]
+    .filter((line) => line !== undefined)
+    .join('\n')
+}
+
+export function formatDiscussResultText(verdict, round, maxRounds, reachedCap = false) {
+  const lines = []
+  if (verdict.status === 'consensus') {
+    lines.push(`🤝【双端讨论达成共识（第 ${round}/${maxRounds} 轮）】`)
+    if (verdict.reply) lines.push(`- **Antigravity 回复**：${verdict.reply}`)
+    if (verdict.agreedPlan) lines.push(`- **双方一致同意的执行方案**：${verdict.agreedPlan}`)
+    if (verdict.delegateToAgy) {
+      lines.push(`- **高难度部分分工**：建议将以下部分交由 \`antigravity_agent\` 执行：${verdict.delegateToAgy}`)
+    }
+    lines.push('\n共识已记录（若有监督拦截已自动解锁），后续监视与双签验收均会尊重此共识，请按约定方案继续推进！')
+  } else if (verdict.status === 'escalate_user') {
+    lines.push(`🙋【双端讨论建议由用户拍板（第 ${round}/${maxRounds} 轮）】`)
+    if (verdict.reply) lines.push(`- **Antigravity 观点**：${verdict.reply}`)
+    if (verdict.userQuestion) lines.push(`- **建议向用户确认的问题**：${verdict.userQuestion}`)
+    lines.push('\n请调用 `ask_user_question` 将双方的关键权衡简洁呈现给用户，待用户拍板后再继续。')
+  } else {
+    lines.push(`💬【双端讨论继续（第 ${round}/${maxRounds} 轮 · 暂未完全达成共识）】`)
+    if (verdict.reply) lines.push(`- **Antigravity 回复与论据**：${verdict.reply}`)
+    if (verdict.counterProposal) lines.push(`- **Antigravity 的折中/替代方案**：${verdict.counterProposal}`)
+    if (verdict.delegateToAgy) {
+      lines.push(`- **高难度编码建议**：可直接调用 \`antigravity_agent\` 承接：${verdict.delegateToAgy}`)
+    }
+    if (reachedCap) {
+      lines.push(
+        `\n⚠️ 已达到本轮讨论轮次上限（${maxRounds} 轮）。请勿继续拉锯：若认可上述折中方案请调用 \`antigravity_collab_ack\` / \`antigravity_agent\` 执行；若仍属重大分歧请调用 \`ask_user_question\` 交由用户决定。`
+      )
+    } else {
+      lines.push(
+        '\n你可以：(1) 若认同上述方案，调用 `antigravity_collab_ack` 或 `antigravity_agent` 直接落地；(2) 若有新的代码/测试证据反驳或补充折中方案，可再次调用 `antigravity_collab_discuss` 推进达成共识。'
+      )
+    }
+  }
+  return lines.join('\n')
+}
+
 export function formatInterventionNotice(verdict, isBlock) {
   const header = isBlock
     ? '🛑【Antigravity 监视器已拦截前台操作】'
@@ -410,7 +599,11 @@ export function formatInterventionNotice(verdict, isBlock) {
   }
   if (isBlock) {
     lines.push(
-      '\n**解锁方式**：当前本地干活工具已被临时锁定。你可以：(1) 直接调用 `antigravity_agent` 将任务交由 Antigravity 处理（自动解锁），或 (2) 调用 `antigravity_collab_ack` 说明你已采纳上述建议及调整后的执行计划以解锁继续推进。'
+      '\n**解锁方式**：当前本地干活工具已被临时锁定。你可以：(1) 直接调用 `antigravity_agent` 将任务交由 Antigravity 处理（自动解锁）；(2) 若认同建议并自行调整，调用 `antigravity_collab_ack` 说明调整后的执行计划解锁；(3) **若有不同意见或新证据**，调用 `antigravity_collab_discuss` 与 Antigravity 展开讨论，达成共识后自动解锁。'
+    )
+  } else {
+    lines.push(
+      '\n如果你对上述建议有不同看法或补充证据，可随时调用 `antigravity_collab_discuss` 与 Antigravity 讨论达成共识。'
     )
   }
   return lines.join('\n')
@@ -434,7 +627,9 @@ export function formatSignoffRejectionNotice(verdict, round, maxRounds) {
       `- **建议委派给 Antigravity**：以下高难度编码/修复建议直接调用 \`antigravity_agent\` 完成：${verdict.delegateToAgy}`
     )
   }
-  lines.push('\n请修复上述问题并验证通过后，再整理最终回复触发下一轮双签验收。')
+  lines.push(
+    '\n请修复上述问题并验证通过后再提交验收；如果你对驳回理由存在技术分歧或掌握新的验证证据，可先调用 `antigravity_collab_discuss` 与 Antigravity 讨论达成共识后再继续。'
+  )
   return lines.join('\n')
 }
 
@@ -488,6 +683,11 @@ export class CollabCoordinator {
         lastWatchdogAt: 0,
         lastWatchdogVerdict: null,
         pendingIntervention: null,
+        discussions: [],
+        discussRoundsUsed: 0,
+        discussInFlight: false,
+        discussTopic: '',
+        activeConsensus: null,
         signoff: {
           status: 'idle', // idle | reviewing | approved | rejected | max_rounds | error
           approved: false,
@@ -524,6 +724,11 @@ export class CollabCoordinator {
     st.consecutiveErrors = 0
     st.pendingIntervention = null
     st.lastWatchdogVerdict = null
+    st.discussions = []
+    st.discussRoundsUsed = 0
+    st.discussInFlight = false
+    st.discussTopic = ''
+    st.activeConsensus = null
     st.signoff = {
       status: 'idle',
       approved: false,
@@ -610,7 +815,7 @@ export class CollabCoordinator {
         iv.suggestion ? `改善建议：${iv.suggestion}` : '',
         iv.betterPlan ? `更优方案：${iv.betterPlan}` : '',
         iv.delegateToAgy ? `高难度任务接管建议：请调用 \`antigravity_agent\` 承接：${iv.delegateToAgy}` : '',
-        '请先调用 `antigravity_agent` 将难题交给 Antigravity，或调用 `antigravity_collab_ack` 说明你已采纳建议并调整计划，方可解锁继续使用本地工具。',
+        '解锁方式：(1) 调用 `antigravity_agent` 委派难题（自动解锁）；(2) 调用 `antigravity_collab_ack` 说明采纳后的调整计划；(3) 若有分歧或新证据，调用 `antigravity_collab_discuss` 与 Antigravity 讨论达成共识（达成共识后自动解锁）。',
       ].filter(Boolean)
       return {
         kind: 'deny',
@@ -629,7 +834,12 @@ export class CollabCoordinator {
     const st = this.ensureSession(sessionId)
     if (!st) return { shouldTriggerWatchdog: false, triggerReason: '' }
 
-    if (toolName === 'antigravity_agent' || toolName === 'antigravity_models' || toolName === 'antigravity_usage') {
+    if (
+      toolName === 'antigravity_agent' ||
+      toolName === 'antigravity_collab_discuss' ||
+      toolName === 'antigravity_models' ||
+      toolName === 'antigravity_usage'
+    ) {
       return { shouldTriggerWatchdog: false, triggerReason: '' }
     }
 
@@ -668,7 +878,7 @@ export class CollabCoordinator {
     if (liveState?.collabWatchdogEnabled === false) {
       return { shouldTriggerWatchdog: false, triggerReason: '' }
     }
-    if (st.watchdogInFlight || st.signoff.inFlight) {
+    if (st.watchdogInFlight || st.signoff.inFlight || st.discussInFlight) {
       return { shouldTriggerWatchdog: false, triggerReason: '' }
     }
     if (toolName === 'antigravity_collab_ack') {
@@ -765,6 +975,85 @@ export class CollabCoordinator {
     return { cleared: true, hadIntervention, prevSummary }
   }
 
+  markDiscussStarted(sessionId, topic = '') {
+    const st = this.ensureSession(sessionId)
+    if (!st) return
+    st.discussInFlight = true
+    st.discussTopic = truncateText(topic, 120)
+    st.updatedAt = Date.now()
+    this.#emit(sessionId)
+  }
+
+  applyDiscussVerdict(sessionId, { topic, myPosition, verdict }) {
+    const st = this.ensureSession(sessionId)
+    if (!st) return null
+    st.discussInFlight = false
+    st.discussTopic = ''
+    st.agyStartedThisTurn = true
+    st.discussRoundsUsed += 1
+
+    const entry = {
+      round: st.discussRoundsUsed,
+      topic: truncateText(topic || '', 200),
+      myPosition: truncateText(myPosition || '', 500),
+      status: verdict.status,
+      reply: truncateText(verdict.reply || '', 600),
+      agreedPlan: truncateText(verdict.agreedPlan || '', 600),
+      counterProposal: truncateText(verdict.counterProposal || '', 600),
+      delegateToAgy: truncateText(verdict.delegateToAgy || '', 300),
+      userQuestion: truncateText(verdict.userQuestion || '', 300),
+      ts: Date.now(),
+    }
+    st.discussions.push(entry)
+    if (st.discussions.length > 12) {
+      st.discussions.splice(0, st.discussions.length - 12)
+    }
+
+    if (verdict.status === 'consensus') {
+      st.activeConsensus = {
+        topic: entry.topic,
+        agreedPlan: entry.agreedPlan || entry.reply,
+        delegateToAgy: entry.delegateToAgy,
+        ts: Date.now(),
+      }
+      if (st.pendingIntervention?.severity === 'block') {
+        st.pendingIntervention = null
+      }
+    }
+
+    st.actions.push({
+      seq: ++st.actionSeq,
+      actor: 'agy',
+      toolName: 'antigravity_collab_discuss',
+      argsSummary: truncateText(topic || myPosition || '', 160),
+      isError: false,
+      risky: false,
+      resultSummary:
+        verdict.status === 'consensus'
+          ? `达成共识：${truncateText(verdict.agreedPlan || verdict.reply, 180)}`
+          : verdict.status === 'escalate_user'
+            ? `建议用户拍板：${truncateText(verdict.userQuestion || verdict.reply, 180)}`
+            : `讨论中：${truncateText(verdict.counterProposal || verdict.reply, 180)}`,
+      ts: Date.now(),
+    })
+    if (st.actions.length > MAX_ACTIONS_PER_SESSION) {
+      st.actions.splice(0, st.actions.length - MAX_ACTIONS_PER_SESSION)
+    }
+
+    st.updatedAt = Date.now()
+    this.#emit(sessionId)
+    return st
+  }
+
+  markDiscussFailed(sessionId) {
+    const st = this.ensureSession(sessionId)
+    if (!st) return
+    st.discussInFlight = false
+    st.discussTopic = ''
+    st.updatedAt = Date.now()
+    this.#emit(sessionId)
+  }
+
   markSignoffStarted(sessionId) {
     const st = this.ensureSession(sessionId)
     if (!st) return
@@ -821,6 +1110,10 @@ export class CollabCoordinator {
       watchdogInFlight: st.watchdogInFlight,
       lastWatchdogVerdict: st.lastWatchdogVerdict ? { ...st.lastWatchdogVerdict } : null,
       pendingIntervention: st.pendingIntervention ? { ...st.pendingIntervention } : null,
+      discussInFlight: st.discussInFlight,
+      discussTopic: st.discussTopic,
+      discussRoundsUsed: st.discussRoundsUsed,
+      activeConsensus: st.activeConsensus ? { ...st.activeConsensus } : null,
       signoff: {
         status: st.signoff.status,
         approved: st.signoff.approved,

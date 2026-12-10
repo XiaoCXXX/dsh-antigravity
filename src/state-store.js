@@ -15,6 +15,8 @@ const MIN_WATCHDOG_INTERVAL = 2
 const MAX_WATCHDOG_INTERVAL = 15
 const MIN_SIGNOFF_ROUNDS = 1
 const MAX_SIGNOFF_ROUNDS = 5
+const MIN_DISCUSS_ROUNDS = 1
+const MAX_DISCUSS_ROUNDS = 5
 
 export function resolveStateFilePath(customPath) {
   if (typeof customPath === 'string' && customPath.trim()) {
@@ -109,6 +111,13 @@ function sanitizeState(raw, defaults) {
     MIN_SIGNOFF_ROUNDS,
     MAX_SIGNOFF_ROUNDS,
     clampInt(defaults.collabMaxSignoffRounds, MIN_SIGNOFF_ROUNDS, MAX_SIGNOFF_ROUNDS, 3)
+  )
+
+  const collabMaxDiscussRounds = clampInt(
+    obj.collabMaxDiscussRounds,
+    MIN_DISCUSS_ROUNDS,
+    MAX_DISCUSS_ROUNDS,
+    clampInt(defaults.collabMaxDiscussRounds, MIN_DISCUSS_ROUNDS, MAX_DISCUSS_ROUNDS, 3)
   )
 
   const defaultMode = VALID_MODES.includes(obj.defaultMode)
@@ -207,6 +216,7 @@ function sanitizeState(raw, defaults) {
     collabWatchdogInterval,
     collabRequireDualSignoff,
     collabMaxSignoffRounds,
+    collabMaxDiscussRounds,
     agyPath,
     defaultModel,
     defaultEffort,
@@ -263,6 +273,7 @@ export class RoutingStateStore {
       collabWatchdogInterval: this.state.collabWatchdogInterval,
       collabRequireDualSignoff: this.state.collabRequireDualSignoff,
       collabMaxSignoffRounds: this.state.collabMaxSignoffRounds,
+      collabMaxDiscussRounds: this.state.collabMaxDiscussRounds,
       agyPath: this.state.agyPath,
       defaultModel: this.state.defaultModel,
       defaultEffort: this.state.defaultEffort,
@@ -330,6 +341,14 @@ export class RoutingStateStore {
         MIN_SIGNOFF_ROUNDS,
         MAX_SIGNOFF_ROUNDS,
         next.collabMaxSignoffRounds
+      )
+    }
+    if (patch.collabMaxDiscussRounds !== undefined) {
+      next.collabMaxDiscussRounds = clampInt(
+        patch.collabMaxDiscussRounds,
+        MIN_DISCUSS_ROUNDS,
+        MAX_DISCUSS_ROUNDS,
+        next.collabMaxDiscussRounds
       )
     }
     if (typeof patch.agyPath === 'string') {

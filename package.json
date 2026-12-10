@@ -1,7 +1,7 @@
 {
   "name": "dsh-antigravity",
-  "version": "1.5.0",
-  "description": "Terms-compliant Google Antigravity integration for DeepSeek Harness (DSH / DSHSD): 4-tier routing (off / collab / work / full), real-time streaming progress monitor via stream-json + SSE, and a dedicated Settings console page.",
+  "version": "1.6.0",
+  "description": "Terms-compliant Google Antigravity plugin for DeepSeek Harness (@deepseek-ai/dsh): 4-tier per-session routing, code-enforced supervised collab (watchdog, bidirectional debate & consensus, dual sign-off), live stream-json/SSE monitor, and native Settings UI.",
   "license": "MIT",
   "type": "module",
   "main": "src/index.js",

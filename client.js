@@ -39,11 +39,14 @@ window.__ModuleLoader__.load({
       collabDualSignoffTitle: "启用双签验收（须 Antigravity 与前台都认为完成才结束本轮）",
       collabDualSignoffDesc: "前台准备结束本轮回答时自动交由 Antigravity 独立复核；未通过则自动续跑本轮并把缺陷与建议交给前台继续修复。",
       collabMaxSignoffLabel: "最大双签返工轮次（1–5，防死循环）",
+      collabMaxDiscussLabel: "最大双端讨论轮次（1–5，分歧协商上限）",
       collabDockBlocked: "🛑 Antigravity 已拦截前台操作",
       collabDockReviewing: "⚖️ Antigravity 正在双签验收本轮结果…",
       collabDockRejected: "⚠️ 双签验收未通过，前台正在按 Antigravity 意见修复",
       collabDockApproved: "✅ Antigravity 与前台已双签确认任务完成",
       collabDockWatching: "👁️ Antigravity 监视器正在审查前台操作…",
+      collabDockDiscussing: "💬 DSH 与 Antigravity 正在讨论方案分歧…",
+      collabDockConsensus: "🤝 双方已达成共识，按一致方案继续推进",
       applyAllTitle: "所有会话自动开启此模式（含 IM Bot 自动创建的会话）",
       applyAllDesc: "开启后，无论是现有会话还是 IM Bot 自动新建的会话，都会自动套用上方选定的路由档位，无需手动逐个开启；关闭则仅对聊天栏里单独覆盖的会话生效。",
       applyAllOn: "全局生效（含 IM Bot）",
@@ -150,11 +153,14 @@ window.__ModuleLoader__.load({
       collabDualSignoffTitle: "Require dual sign-off (both Antigravity and foreground must approve completion)",
       collabDualSignoffDesc: "Before a turn ends, Antigravity independently reviews the work; rejections automatically keep the turn open with concrete fixes.",
       collabMaxSignoffLabel: "Max dual sign-off rounds (1–5, loop guard)",
+      collabMaxDiscussLabel: "Max agent discussion rounds (1–5, debate cap)",
       collabDockBlocked: "🛑 Antigravity blocked foreground action",
       collabDockReviewing: "⚖️ Antigravity is running dual sign-off review…",
       collabDockRejected: "⚠️ Dual sign-off rejected — foreground fixing issues",
       collabDockApproved: "✅ Dual sign-off approved by Antigravity & foreground",
       collabDockWatching: "👁️ Antigravity watchdog is reviewing foreground…",
+      collabDockDiscussing: "💬 DSH & Antigravity are discussing a disagreement…",
+      collabDockConsensus: "🤝 Consensus reached — continuing with agreed plan",
       applyAllTitle: "Enable automatically for all sessions (including IM Bot auto-created sessions)",
       applyAllDesc: "When ON, all existing sessions and new sessions created automatically by IM Bot inherit the selected routing tier without manual toggling. When OFF, only sessions overridden in the composer bar use routing.",
       applyAllOn: "All Sessions (incl. IM Bot)",
@@ -810,7 +816,13 @@ window.__ModuleLoader__.load({
       const collab = collabBySession && collabBySession[sessionId] ? collabBySession[sessionId] : null;
       let collabBanner = null;
       if (collab) {
-        if (collab.pendingIntervention && collab.pendingIntervention.severity === "block") {
+        if (collab.discussInFlight) {
+          collabBanner = {
+            cls: "warn",
+            title: t("collabDockDiscussing"),
+            detail: collab.discussTopic || "",
+          };
+        } else if (collab.pendingIntervention && collab.pendingIntervention.severity === "block") {
           collabBanner = {
             cls: "blocked",
             title: t("collabDockBlocked"),
@@ -839,6 +851,12 @@ window.__ModuleLoader__.load({
             cls: "ok",
             title: t("collabDockApproved"),
             detail: collab.signoff.lastSummary || "",
+          };
+        } else if (collab.activeConsensus && Date.now() - (collab.activeConsensus.ts || 0) < 20000) {
+          collabBanner = {
+            cls: "ok",
+            title: t("collabDockConsensus"),
+            detail: collab.activeConsensus.agreedPlan || collab.activeConsensus.topic || "",
           };
         }
       }
@@ -1066,6 +1084,7 @@ window.__ModuleLoader__.load({
         collabWatchdogInterval: 4,
         collabRequireDualSignoff: true,
         collabMaxSignoffRounds: 3,
+        collabMaxDiscussRounds: 3,
         agyPath: "",
         defaultModel: "",
         defaultEffort: "",
@@ -1406,6 +1425,21 @@ window.__ModuleLoader__.load({
                     value: String(state.collabMaxSignoffRounds ?? 3),
                     disabled: saving || state.collabRequireDualSignoff === false,
                     onChange: (e) => patchState({ collabMaxSignoffRounds: Number(e.target.value) }),
+                  },
+                  [1, 2, 3, 4, 5].map((n) => h("option", { key: n, value: String(n) }, String(n)))
+                )
+              ),
+              h(
+                "div",
+                { className: "dsh-agy-field" },
+                h("label", { className: "dsh-agy-label" }, t("collabMaxDiscussLabel")),
+                h(
+                  "select",
+                  {
+                    className: "dsh-agy-select",
+                    value: String(state.collabMaxDiscussRounds ?? 3),
+                    disabled: saving,
+                    onChange: (e) => patchState({ collabMaxDiscussRounds: Number(e.target.value) }),
                   },
                   [1, 2, 3, 4, 5].map((n) => h("option", { key: n, value: String(n) }, String(n)))
                 )
@@ -1920,6 +1954,18 @@ window.__ModuleLoader__.load({
           {
             name: "tool.call.toolview",
             key: "antigravity_agent",
+            locale: NS,
+            inject: (sessionId) => ({ sessionId, t }),
+          },
+          AntigravityToolView
+        )
+      );
+
+      ctx.slots.inject("tool.call.toolview", () =>
+        ctx.slots.register(
+          {
+            name: "tool.call.toolview",
+            key: "antigravity_collab_discuss",
             locale: NS,
             inject: (sessionId) => ({ sessionId, t }),
           },

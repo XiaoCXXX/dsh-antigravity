@@ -25,13 +25,16 @@ import { AgyRunner, VALID_EFFORTS, VALID_MODES } from './agy-runner.js'
 import {
   COLLAB_BOOTSTRAP_ALLOW,
   CollabCoordinator,
+  buildDiscussPrompt,
   buildSignoffPrompt,
   buildWatchdogPrompt,
   createCollabNoticeMessage,
   extractTurnContextFromSession,
+  formatDiscussResultText,
   formatInterventionNotice,
   formatSignoffRejectionNotice,
   isCasualGreetingPrompt,
+  parseDiscussVerdict,
   parseSignoffVerdict,
   parseWatchdogVerdict,
   summarizeToolResult,
@@ -59,6 +62,7 @@ const DEFAULT_CONFIG = Object.freeze({
   collabWatchdogInterval: 4,
   collabRequireDualSignoff: true,
   collabMaxSignoffRounds: 3,
+  collabMaxDiscussRounds: 3,
   routeAllToAntigravity: false,
   sandbox: false,
   defaultTimeoutSeconds: 600,
@@ -74,6 +78,7 @@ const DEFAULT_CONFIG = Object.freeze({
 const ROUTE_DEFAULT_ALLOW = Object.freeze([
   'antigravity_agent',
   'antigravity_collab_ack',
+  'antigravity_collab_discuss',
   'antigravity_models',
   'antigravity_usage',
   'ask_user_question',
@@ -140,6 +145,10 @@ function normalizeConfig(rawConfig) {
       typeof cfg.collabMaxSignoffRounds === 'number' && Number.isFinite(cfg.collabMaxSignoffRounds)
         ? Math.min(5, Math.max(1, Math.round(cfg.collabMaxSignoffRounds)))
         : DEFAULT_CONFIG.collabMaxSignoffRounds,
+    collabMaxDiscussRounds:
+      typeof cfg.collabMaxDiscussRounds === 'number' && Number.isFinite(cfg.collabMaxDiscussRounds)
+        ? Math.min(5, Math.max(1, Math.round(cfg.collabMaxDiscussRounds)))
+        : DEFAULT_CONFIG.collabMaxDiscussRounds,
     sandbox: cfg.sandbox === true,
     defaultTimeoutSeconds:
       typeof cfg.defaultTimeoutSeconds === 'number' && Number.isFinite(cfg.defaultTimeoutSeconds) && cfg.defaultTimeoutSeconds > 0
@@ -327,7 +336,13 @@ function buildRoutingPromptText(effectiveMode, live) {
     }
     if (live.collabWatchdogEnabled !== false) {
       rules.push(
-        '2. **全程接受 Antigravity 监视与纠偏**：Antigravity 监视器会持续审查你的前台操作轨迹。若它发现你在踩坑/干蠢事或有更优方案，会通过通知或直接拦截（`block`）把改善建议与更优方案交给你。若触发拦截锁定，请立刻：(a) 调用 `antigravity_agent` 将难题移交 Antigravity（自动解锁），或 (b) 调用 `antigravity_collab_ack` 说明采纳意见后的新计划解锁继续。'
+        '2. **全程接受 Antigravity 监视与纠偏，并可随时平等讨论**：Antigravity 监视器会持续审查你的前台操作轨迹。若它给出建议、更优方案或触发拦截（`block`），你可以：(a) 调用 `antigravity_agent` 将难题移交 Antigravity（自动解锁）；(b) 若认同建议，调用 `antigravity_collab_ack` 说明采纳后的计划解锁；(c) **若你存在不同意见、掌握新证据或想共同权衡方案**，调用 **`antigravity_collab_discuss`** 与 Antigravity 展开讨论（最多 ' +
+          (live.collabMaxDiscussRounds || 3) +
+          ' 轮），双方达成共识后自动解锁继续推进；如属产品取舍分歧则用 `ask_user_question` 请用户拍板。'
+      )
+    } else {
+      rules.push(
+        '2. **双端平等沟通与共识协商**：遇到架构权衡、方案分歧或不确定点时，随时调用 **`antigravity_collab_discuss`** 与 Antigravity 讨论达成共识后再动工。'
       )
     }
     rules.push(
@@ -726,6 +741,216 @@ function createAntigravityCollabAckTool(collabCoordinator) {
         message: res.hadIntervention
           ? `已记录你对 Antigravity 监督拦截（「${res.prevSummary || '改进建议'}」）的响应与新计划，本地工具已解锁。请严格按改进方案推进，高难度编码任务请优先交由 \`antigravity_agent\`。`
           : '当前没有处于锁定状态的 Antigravity 监督拦截，已将你的协作计划记录在案。',
+      }
+    },
+  }
+}
+
+function createAntigravityCollabDiscussTool(ctx, runner, stateStore, runTracker, collabCoordinator) {
+  return {
+    name: 'antigravity_collab_discuss',
+    description:
+      'Discuss a technical disagreement, design trade-off, watchdog block, or sign-off rejection directly with Antigravity (read-only plan mode) so both agents can evaluate evidence and reach consensus before continuing.',
+    parameters: {
+      type: 'object',
+      properties: {
+        topic: {
+          type: 'string',
+          description: 'Concise topic of the discussion or disagreement.',
+        },
+        my_position: {
+          type: 'string',
+          description: 'Your current position, reasoning, or counter-argument to share with Antigravity.',
+        },
+        evidence: {
+          type: 'string',
+          description: 'Optional concrete evidence (file paths, command/test output, constraints) supporting your position.',
+        },
+        proposed_consensus: {
+          type: 'string',
+          description: 'Optional concrete compromise or agreed execution plan you propose.',
+        },
+        cwd: {
+          type: 'string',
+          description: 'Optional working directory; omit to inherit the current session working directory.',
+        },
+      },
+      required: ['topic', 'my_position'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          status: { type: 'string' },
+          round: { type: 'integer' },
+          max_rounds: { type: 'integer' },
+          unlocked: { type: 'boolean' },
+          agreed_plan: { type: 'string' },
+          reply: { type: 'string' },
+          counter_proposal: { type: 'string' },
+          delegate_to_agy: { type: 'string' },
+          user_question: { type: 'string' },
+          run_id: { type: 'string' },
+          conversation_id: { type: 'string' },
+          rendered: { type: 'string' },
+        },
+        required: [
+          'status',
+          'round',
+          'max_rounds',
+          'unlocked',
+          'agreed_plan',
+          'reply',
+          'counter_proposal',
+          'delegate_to_agy',
+          'user_question',
+          'run_id',
+          'conversation_id',
+          'rendered',
+        ],
+      },
+      render(_args, value) {
+        return [{ type: 'text', text: value.rendered || value.reply || '' }]
+      },
+      presentationMeta(args, value) {
+        const meta = {
+          provider: 'antigravity',
+          status: value?.status === 'consensus' ? 'SUCCESS' : 'DISCUSSING',
+          model: 'plan',
+          durationSeconds: 0,
+        }
+        if (typeof value?.run_id === 'string' && value.run_id.trim()) {
+          meta.runId = value.run_id.trim()
+        }
+        if (typeof args?.topic === 'string' && args.topic.trim()) {
+          meta.description = `[双端讨论] ${args.topic.trim()}`
+        }
+        if (typeof value?.conversation_id === 'string' && value.conversation_id.trim()) {
+          meta.conversationId = value.conversation_id.trim()
+        }
+        return meta
+      },
+    },
+    isConcurrencySafe: () => true,
+    async execute(args, exec) {
+      const topic = typeof args?.topic === 'string' ? args.topic.trim() : ''
+      const myPosition = typeof args?.my_position === 'string' ? args.my_position.trim() : ''
+      if (!topic || !myPosition) {
+        throw new Error('antigravity_collab_discuss requires non-empty `topic` and `my_position`')
+      }
+      const evidence = typeof args?.evidence === 'string' ? args.evidence.trim() : ''
+      const proposedConsensus = typeof args?.proposed_consensus === 'string' ? args.proposed_consensus.trim() : ''
+
+      const sid = sessionIdOf(exec?.agent)
+      const live = stateStore.getState()
+      const maxRounds = Math.max(1, Math.min(5, Number(live.collabMaxDiscussRounds) || 3))
+      const st = sid ? collabCoordinator.ensureSession(sid) : null
+      const used = st ? st.discussRoundsUsed : 0
+
+      if (used >= maxRounds) {
+        const msg =
+          `⚠️【双端讨论已达本轮上限（${maxRounds}/${maxRounds} 轮）】\n` +
+          '为避免无限拉锯消耗额度，请不要继续发起新讨论：若可接受折中方案，请调用 `antigravity_collab_ack` 或 `antigravity_agent` 执行；若仍存在关键取舍分歧，请调用 `ask_user_question` 交由用户拍板。'
+        return {
+          status: 'max_rounds',
+          round: used,
+          max_rounds: maxRounds,
+          unlocked: false,
+          agreed_plan: st?.activeConsensus?.agreedPlan || '',
+          reply: msg,
+          counter_proposal: '',
+          delegate_to_agy: '',
+          user_question: '',
+          run_id: '',
+          conversation_id: '',
+          rendered: msg,
+        }
+      }
+
+      const nextRound = used + 1
+      const hadBlockBefore = Boolean(st?.pendingIntervention?.severity === 'block')
+      const extracted = extractTurnContextFromSession(exec?.agent?.session)
+      const userPrompt = extracted.userPrompt || st?.userPrompt || ''
+
+      if (sid) collabCoordinator.markDiscussStarted(sid, topic)
+
+      const prompt = buildDiscussPrompt({
+        userPrompt,
+        actions: st?.actions || [],
+        pendingIntervention: st?.pendingIntervention || null,
+        lastSignoff: st?.signoff || null,
+        discussions: st?.discussions || [],
+        topic,
+        myPosition,
+        evidence,
+        proposedConsensus,
+        round: nextRound,
+        maxRounds,
+      })
+
+      let review
+      try {
+        review = await runCollabReviewTask({
+          ctx,
+          runner,
+          stateStore,
+          runTracker,
+          agent: exec?.agent,
+          sessionId: sid,
+          callId: typeof exec?.callId === 'string' ? exec.callId : '',
+          requestedCwd: typeof args?.cwd === 'string' ? args.cwd : '',
+          description: `[双端讨论 #${nextRound}/${maxRounds}] ${topic.slice(0, 48)}`,
+          prompt,
+          signal: exec?.signal,
+        })
+      } catch (err) {
+        if (sid) collabCoordinator.markDiscussFailed(sid)
+        throw err
+      }
+
+      const result = review.result
+      if (!result || result.status !== 'SUCCESS') {
+        if (sid) collabCoordinator.markDiscussFailed(sid)
+        const errMsg = `Antigravity 讨论调用未成功（status=${result?.status || 'ERROR'}）：${result?.stderr_tail || '请稍后重试'}`
+        return {
+          status: 'error',
+          round: nextRound,
+          max_rounds: maxRounds,
+          unlocked: false,
+          agreed_plan: '',
+          reply: errMsg,
+          counter_proposal: '',
+          delegate_to_agy: '',
+          user_question: '',
+          run_id: review.runId || '',
+          conversation_id: result?.conversation_id || '',
+          rendered: errMsg,
+        }
+      }
+
+      const verdict = parseDiscussVerdict(result.response)
+      if (sid) {
+        collabCoordinator.applyDiscussVerdict(sid, { topic, myPosition, verdict })
+      }
+      const reachedCap = nextRound >= maxRounds && verdict.status === 'continue'
+      const rendered = formatDiscussResultText(verdict, nextRound, maxRounds, reachedCap)
+      const unlocked = verdict.status === 'consensus' && hadBlockBefore
+
+      return {
+        status: verdict.status,
+        round: nextRound,
+        max_rounds: maxRounds,
+        unlocked,
+        agreed_plan: verdict.agreedPlan || '',
+        reply: verdict.reply || '',
+        counter_proposal: verdict.counterProposal || '',
+        delegate_to_agy: verdict.delegateToAgy || '',
+        user_question: verdict.userQuestion || '',
+        run_id: review.runId || '',
+        conversation_id: result.conversation_id || '',
+        rendered,
       }
     },
   }
@@ -1342,7 +1567,7 @@ function registerSlashCommands(ctx, runner, config, stateStore, runTracker) {
               : []),
             `- 全局默认路由：${MODE_LABELS[st.routingMode] || st.routingMode}`,
             `- 协作分工偏好：${COLLAB_STYLE_LABELS[st.collabStyle] || st.collabStyle}`,
-            `- 协作监督门禁：开局必启=${st.collabRequireStartFirst ? '开' : '关'} | 监视纠偏=${st.collabWatchdogEnabled ? `开(每${st.collabWatchdogInterval}步)` : '关'} | 双签验收=${st.collabRequireDualSignoff ? `开(上限${st.collabMaxSignoffRounds}轮)` : '关'}`,
+            `- 协作监督门禁：开局必启=${st.collabRequireStartFirst ? '开' : '关'} | 监视纠偏=${st.collabWatchdogEnabled ? `开(每${st.collabWatchdogInterval}步)` : '关'} | 双端讨论上限=${st.collabMaxDiscussRounds}轮 | 双签验收=${st.collabRequireDualSignoff ? `开(上限${st.collabMaxSignoffRounds}轮)` : '关'}`,
             `- 所有会话自动开启（含 IM Bot）：${st.applyToAllSessions ? '✅ 是' : '⚪ 否（仅单会话覆盖）'}`,
             `- 完全路由原样保真输出：${st.preserveResponseVerbatim ? '开启' : '关闭'}`,
             `- 二进制路径：${bin}（v${version}）`,
@@ -1421,22 +1646,25 @@ async function runCollabReviewTask({
   runTracker,
   agent,
   sessionId,
+  callId = '',
+  requestedCwd = '',
   description,
   prompt,
   signal,
 }) {
   const live = stateStore.getState()
-  const cwd = await resolveWorkingDir(ctx, { agent, signal }, '')
+  const cwd = await resolveWorkingDir(ctx, { agent, signal }, requestedCwd)
   const mergedDirs = [...live.extraAddDirs]
   const uniqueAddDirs = [...new Set(mergedDirs.map((d) => (isAbsolute(d) ? resolve(d) : resolve(cwd, d))))]
 
   // Avoid concurrent `--conversation <sameId>` mutation if another agy task is already active in this session
-  const hasOtherActiveRun = runTracker.listRuns({ sessionId, activeOnly: true }).length > 0
-  const boundConvId = live.autoReuseConversation && !hasOtherActiveRun ? stateStore.getSessionConversation(sessionId) : ''
+  const hasOtherActiveRun = sessionId ? runTracker.listRuns({ sessionId, activeOnly: true }).length > 0 : false
+  const boundConvId =
+    sessionId && live.autoReuseConversation && !hasOtherActiveRun ? stateStore.getSessionConversation(sessionId) : ''
 
   const tracked = runTracker.createRun({
-    callId: `collab-${randomUUID()}`,
-    sessionId,
+    callId: callId || `collab-${randomUUID()}`,
+    sessionId: sessionId || '',
     description,
     prompt,
     model: live.defaultModel || 'default',
@@ -1478,7 +1706,7 @@ async function runCollabReviewTask({
   if (sessionId && result.conversation_id && live.autoReuseConversation && result.status === 'SUCCESS' && !stateStore.getSessionConversation(sessionId)) {
     stateStore.setSessionConversation(sessionId, result.conversation_id)
   }
-  return result
+  return { result, runId: tracked.runId }
 }
 
 export function apply(ctx, rawConfig = {}) {
@@ -1499,6 +1727,7 @@ export function apply(ctx, rawConfig = {}) {
       collabWatchdogInterval: config.collabWatchdogInterval,
       collabRequireDualSignoff: config.collabRequireDualSignoff,
       collabMaxSignoffRounds: config.collabMaxSignoffRounds,
+      collabMaxDiscussRounds: config.collabMaxDiscussRounds,
       agyPath: config.agyPath,
       defaultModel: config.defaultModel,
       defaultEffort: config.defaultEffort,
@@ -1537,6 +1766,7 @@ export function apply(ctx, rawConfig = {}) {
       createAntigravityAgentTool(ctx, runner, config, stateStore, runTracker, pendingBackgroundSpecs, collabCoordinator)
     )
     ctx.tools.register(createAntigravityCollabAckTool(collabCoordinator))
+    ctx.tools.register(createAntigravityCollabDiscussTool(ctx, runner, stateStore, runTracker, collabCoordinator))
     ctx.tools.register(createAntigravityModelsTool(runner))
     ctx.tools.register(createAntigravityUsageTool(runner))
   }
@@ -1561,7 +1791,7 @@ export function apply(ctx, rawConfig = {}) {
   // Trigger asynchronous Antigravity watchdog review of recent foreground actions
   const launchWatchdogAsync = (agent, sid, triggerReason, live) => {
     const st = collabCoordinator.ensureSession(sid)
-    if (!st || st.watchdogInFlight || st.signoff.inFlight) return
+    if (!st || st.watchdogInFlight || st.signoff.inFlight || st.discussInFlight) return
     collabCoordinator.markWatchdogStarted(sid)
 
     const extracted = extractTurnContextFromSession(agent?.session)
@@ -1571,6 +1801,7 @@ export function apply(ctx, rawConfig = {}) {
       actions: st.actions,
       collabStyle: live.collabStyle,
       triggerReason,
+      activeConsensus: st.activeConsensus,
     })
 
     runCollabReviewTask({
@@ -1583,7 +1814,7 @@ export function apply(ctx, rawConfig = {}) {
       description: `[监视审查] ${triggerReason.slice(0, 42)}`,
       prompt,
     })
-      .then((res) => {
+      .then(({ result: res }) => {
         if (!res || res.status !== 'SUCCESS') {
           collabCoordinator.markWatchdogFailed(sid)
           return
@@ -1715,7 +1946,12 @@ export function apply(ctx, rawConfig = {}) {
       // let this turn settle so DSH wakes the parent automatically when the background subagent delivers.
       const activeWorkRuns = runTracker
         .listRuns({ sessionId: sid, activeOnly: true })
-        .filter((r) => !String(r.description || '').startsWith('[监视审查]') && !String(r.description || '').startsWith('[双签验收'))
+        .filter(
+          (r) =>
+            !String(r.description || '').startsWith('[监视审查]') &&
+            !String(r.description || '').startsWith('[双签验收') &&
+            !String(r.description || '').startsWith('[双端讨论')
+        )
       if (activeWorkRuns.length > 0) return
 
       const st = collabCoordinator.ensureSession(sid)
@@ -1750,11 +1986,12 @@ export function apply(ctx, rawConfig = {}) {
         assistantResponse,
         round: nextRound,
         maxRounds,
+        activeConsensus: st.activeConsensus,
       })
 
       let result
       try {
-        result = await runCollabReviewTask({
+        const review = await runCollabReviewTask({
           ctx,
           runner,
           stateStore,
@@ -1765,6 +2002,7 @@ export function apply(ctx, rawConfig = {}) {
           prompt: signoffPrompt,
           signal,
         })
+        result = review.result
       } catch (err) {
         if (signal?.aborted) {
           collabCoordinator.markSignoffSkippedOrError(sid, 'idle', '')
@@ -1867,6 +2105,7 @@ export {
   RunTracker,
   normalizeConfig,
   createAntigravityCollabAckTool,
+  createAntigravityCollabDiscussTool,
   createAntigravitySubagentProvider,
   buildRoutingPromptText,
 }
